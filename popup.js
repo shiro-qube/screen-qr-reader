@@ -7,6 +7,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('result') ||
     document.querySelector('.results, .result-container, main');
 
+  const deepScanContainer = document.createElement('div');
+  deepScanContainer.className = 'deep-scan-panel';
+  deepScanContainer.hidden = true;
+  if (resultsEl) {
+    resultsEl.insertAdjacentElement('afterend', deepScanContainer);
+  }
+
   const setStatus = (text, state = '') => {
     if (!statusEl) return;
     statusEl.textContent = text;
@@ -20,6 +27,73 @@ document.addEventListener('DOMContentLoaded', async () => {
     msg.className = isError ? 'message error' : 'message';
     msg.textContent = text;
     resultsEl.appendChild(msg);
+  };
+
+  const renderDetectionCards = (detections, canvas, tabId, startIndex = 0) => {
+    if (!resultsEl) return;
+    if (startIndex === 0) {
+      resultsEl.innerHTML = '';
+    }
+    for (let i = startIndex; i < detections.length; i++) {
+      const item = detections[i];
+      const thumbUrl = cropThumbnail(canvas, item.box);
+      const card = buildResultCard(item.rawValue, thumbUrl, tabId);
+      resultsEl.appendChild(card);
+    }
+  };
+
+  const renderDeepScanPanel = ({ autoCompleted, canvas, collector, tabId }) => {
+    deepScanContainer.innerHTML = '';
+    deepScanContainer.hidden = false;
+
+    const note = document.createElement('div');
+    note.className = 'deep-scan-note';
+
+    if (autoCompleted) {
+      note.textContent = 'Auto deep scan (6×4) completed.';
+      deepScanContainer.appendChild(note);
+      return;
+    }
+
+    note.textContent = 'Missing a small QR code?';
+    const deepScanBtn = document.createElement('button');
+    deepScanBtn.type = 'button';
+    deepScanBtn.className = 'deep-scan-btn';
+    deepScanBtn.textContent = 'Deep scan (6×4)';
+
+deepScanBtn.addEventListener('click', async () => {
+      deepScanBtn.disabled = true;
+      deepScanBtn.textContent = 'Scanning (6×4)...';
+      setStatus('Deep scanning...', 'scanning');
+
+      const prevCount = collector.results.length;
+      try {
+        await nextFrame();
+        const added = runDeepScan(canvas, collector, true);
+
+        if (added > 0) {
+          renderDetectionCards(collector.results, canvas, tabId, prevCount);
+          setStatus(`${collector.results.length} found (+${added})`, 'success');
+          note.textContent = `Deep scan found ${added} more QR code(s).`;
+        } else {
+          setStatus(`${collector.results.length} found`, 'success');
+          note.textContent = 'Deep scan complete. No additional QR codes found.';
+        }
+        deepScanBtn.textContent = 'Deep scan complete';
+      } catch (err) {
+        if (collector.results.length > prevCount) {
+          renderDetectionCards(collector.results, canvas, tabId, prevCount);
+        }
+        setStatus(`${collector.results.length} found`, 'success');
+        note.textContent =
+          err && err.message ? err.message : 'Deep scan failed.';
+        deepScanBtn.disabled = false;
+        deepScanBtn.textContent = 'Retry deep scan (6×4)';
+      }
+    });
+
+    deepScanContainer.appendChild(note);
+    deepScanContainer.appendChild(deepScanBtn);
   };
 
   try {
@@ -47,23 +121,38 @@ document.addEventListener('DOMContentLoaded', async () => {
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(img, 0, 0);
 
-    const detections = await detectQRCodes(canvas, ctx);
+    const collector = createDetectionCollector();
+    await detectStandardQRCodes(canvas, ctx, collector);
 
-    if (detections.length === 0) {
+    let autoDeepScanned = false;
+
+    // 1つも検出できなかった場合のみ、自動で6×4再スキャンを実施
+    if (collector.results.length === 0) {
+      autoDeepScanned = true;
+      setStatus('Deep scanning (6×4)...', 'scanning');
+      await nextFrame();
+      runDeepScan(canvas, collector, false);
+    }
+
+    if (collector.results.length === 0) {
       setStatus('0 found', 'empty');
-      renderMessage('No QR codes found on the visible screen.');
+      renderMessage(
+        'No QR codes found on the visible screen (including 6×4 deep scan).'
+      );
+      deepScanContainer.hidden = true;
       return;
     }
 
-    setStatus(`${detections.length} found`, 'success');
-    resultsEl.innerHTML = '';
-
-    detections.forEach((item) => {
-      const thumbUrl = cropThumbnail(canvas, item.box);
-      const card = buildResultCard(item.rawValue, thumbUrl, tab.id);
-      resultsEl.appendChild(card);
+    setStatus(`${collector.results.length} found`, 'success');
+    renderDetectionCards(collector.results, canvas, tab.id, 0);
+    renderDeepScanPanel({
+      autoCompleted: autoDeepScanned,
+      canvas,
+      collector,
+      tabId: tab.id,
     });
   } catch (err) {
+    deepScanContainer.hidden = true;
     setStatus('Error', 'error');
     renderMessage(
       err && err.message
@@ -74,6 +163,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 });
 
+function nextFrame() {
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => setTimeout(resolve, 0));
+  });
+}
+
 function loadImage(src) {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -83,53 +178,189 @@ function loadImage(src) {
   });
 }
 
-async function detectQRCodes(canvas, ctx) {
+function createDetectionCollector(initial = []) {
+  const results = [];
+
+  const addDetection = (rawValue, box) => {
+    if (!rawValue) return false;
+    const normalizedBox =
+      box && box.width > 0 && box.height > 0 ? box : null;
+
+    const isDuplicate = results.some((existing) => {
+      if (existing.rawValue !== rawValue) return false;
+      if (!existing.box || !normalizedBox) return true;
+
+      const cx = normalizedBox.x + normalizedBox.width / 2;
+      const cy = normalizedBox.y + normalizedBox.height / 2;
+      const ecx = existing.box.x + existing.box.width / 2;
+      const ecy = existing.box.y + existing.box.height / 2;
+      const threshold =
+        Math.max(
+          normalizedBox.width,
+          normalizedBox.height,
+          existing.box.width,
+          existing.box.height
+        ) * 0.6;
+      return Math.hypot(cx - ecx, cy - ecy) < threshold;
+    });
+
+    if (!isDuplicate) {
+      results.push({ rawValue, box: normalizedBox });
+      return true;
+    }
+    return false;
+  };
+
+  initial.forEach((item) => addDetection(item.rawValue, item.box));
+  return { results, addDetection };
+}
+
+function createGridTileCoords(width, height, cols, rows, overlap) {
+  const tileW = Math.ceil(width / (cols - (cols - 1) * overlap));
+  const tileH = Math.ceil(height / (rows - (rows - 1) * overlap));
+  const stepX = Math.floor(tileW * (1 - overlap));
+  const stepY = Math.floor(tileH * (1 - overlap));
+  const maxSx = Math.max(0, width - tileW);
+  const maxSy = Math.max(0, height - tileH);
+
+  const coords = [];
+  const seen = new Set();
+  const pushCoord = (sx, sy) => {
+    const x = Math.min(Math.max(0, Math.round(sx)), maxSx);
+    const y = Math.min(Math.max(0, Math.round(sy)), maxSy);
+    const key = `${x},${y}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      coords.push({ x, y });
+    }
+  };
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      pushCoord(c * stepX, r * stepY);
+    }
+  }
+
+  return { tileW, tileH, stepX, stepY, coords };
+}
+
+function createOffsetTileCoords(width, height, baseGrid) {
+  const { tileW, tileH, stepX, stepY } = baseGrid;
+  const maxSx = Math.max(0, width - tileW);
+  const maxSy = Math.max(0, height - tileH);
+  const seen = new Set(baseGrid.coords.map((p) => `${p.x},${p.y}`));
+
+  const coords = [];
+  const pushCoord = (sx, sy) => {
+    const x = Math.min(Math.max(0, Math.round(sx)), maxSx);
+    const y = Math.min(Math.max(0, Math.round(sy)), maxSy);
+    const key = `${x},${y}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      coords.push({ x, y });
+    }
+  };
+
+  // Xだけ stepX / 2 ずらした 2×2（4枚）: 上端・下端を含む縦の継ぎ目をカバー
+  for (let r = 0; r < 2; r++) {
+    for (let c = 0; c < 2; c++) {
+      pushCoord((c + 0.5) * stepX, r * stepY);
+    }
+  }
+
+  // Yだけ stepY / 2 ずらした 3×1（3枚）: 左端・右端を含む横の継ぎ目をカバー
+  for (let c = 0; c < 3; c++) {
+    pushCoord(c * stepX, 0.5 * stepY);
+  }
+
+  return { tileW, tileH, coords };
+}
+
+function scanTiles(
+  sourceCanvas,
+  tileW,
+  tileH,
+  coords,
+  inversionAttempts,
+  addDetection
+) {
+  const tileCanvas = document.createElement('canvas');
+  tileCanvas.width = tileW;
+  tileCanvas.height = tileH;
+  const tileCtx = tileCanvas.getContext('2d', { willReadFrequently: true });
+
+  for (const { x: sx, y: sy } of coords) {
+    const sw = Math.min(tileW, sourceCanvas.width - sx);
+    const sh = Math.min(tileH, sourceCanvas.height - sy);
+    if (sw <= 0 || sh <= 0) continue;
+
+    tileCtx.clearRect(0, 0, tileW, tileH);
+    tileCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+    const hit = scanCanvasWithJsQR(
+      tileCanvas,
+      tileCtx,
+      inversionAttempts,
+      sw,
+      sh
+    );
+    if (hit) {
+      addDetection(hit.rawValue, {
+        x: sx + hit.box.x,
+        y: sy + hit.box.y,
+        width: hit.box.width,
+        height: hit.box.height,
+      });
+    }
+  }
+}
+
+async function detectStandardQRCodes(canvas, ctx, collector) {
   // 1. Native BarcodeDetector (if supported)
   if ('BarcodeDetector' in window) {
     try {
       const detector = new BarcodeDetector({ formats: ['qr_code'] });
       const barcodes = await detector.detect(canvas);
       if (barcodes && barcodes.length > 0) {
-        return barcodes.map((b) => ({
-          rawValue: b.rawValue,
-          box: b.boundingBox
-            ? {
-                x: b.boundingBox.x,
-                y: b.boundingBox.y,
-                width: b.boundingBox.width,
-                height: b.boundingBox.height,
-              }
-            : null,
-        }));
+        barcodes.forEach((b) => {
+          collector.addDetection(
+            b.rawValue,
+            b.boundingBox
+              ? {
+                  x: b.boundingBox.x,
+                  y: b.boundingBox.y,
+                  width: b.boundingBox.width,
+                  height: b.boundingBox.height,
+                }
+              : null
+          );
+        });
+        if (collector.results.length > 0) {
+          return;
+        }
       }
     } catch (_) {
       // Fall through to jsQR
     }
   }
 
-  // 2. Multi-scale + Tiled scan with jsQR
+  // 2. Multi-scale + 3x2 + 7 offset tiles with jsQR
   if (typeof jsQR !== 'function') {
-    return [];
+    return;
   }
 
-  const results = [];
-  const addDetection = (rawValue, box) => {
-    if (!rawValue) return;
-    const cx = box.x + box.width / 2;
-    const cy = box.y + box.height / 2;
-    const threshold = Math.max(box.width, box.height) * 0.6;
-
-    const isDuplicate = results.some((existing) => {
-      if (existing.rawValue !== rawValue) return false;
-      const ecx = existing.box.x + existing.box.width / 2;
-      const ecy = existing.box.y + existing.box.height / 2;
-      return Math.hypot(cx - ecx, cy - ecy) < threshold;
-    });
-
-    if (!isDuplicate) {
-      results.push({ rawValue, box });
-    }
-  };
+  const baseGrid3x2 = createGridTileCoords(
+    canvas.width,
+    canvas.height,
+    3,
+    2,
+    0.25
+  );
+  const offsetGrid7 = createOffsetTileCoords(
+    canvas.width,
+    canvas.height,
+    baseGrid3x2
+  );
 
   const runScanPass = (inversionAttempts) => {
     // Pass A: Downscaled full-screen scans (fixes HiDPI / large QR failure)
@@ -150,7 +381,7 @@ async function detectQRCodes(canvas, ctx) {
 
       const hit = scanCanvasWithJsQR(tmp, tctx, inversionAttempts);
       if (hit) {
-        addDetection(hit.rawValue, {
+        collector.addDetection(hit.rawValue, {
           x: hit.box.x / scale,
           y: hit.box.y / scale,
           width: hit.box.width / scale,
@@ -159,47 +390,31 @@ async function detectQRCodes(canvas, ctx) {
       }
     }
 
-    // Pass B: Overlapping 3x2 grid tiles (isolates QR from surrounding UI noise & finds multiple QRs)
-    const cols = 3;
-    const rows = 2;
-    const overlap = 0.25;
-    const tileW = Math.ceil(canvas.width / (cols - (cols - 1) * overlap));
-    const tileH = Math.ceil(canvas.height / (rows - (rows - 1) * overlap));
-    const stepX = Math.floor(tileW * (1 - overlap));
-    const stepY = Math.floor(tileH * (1 - overlap));
+    // Pass B: Overlapping 3x2 grid tiles (6 tiles)
+    scanTiles(
+      canvas,
+      baseGrid3x2.tileW,
+      baseGrid3x2.tileH,
+      baseGrid3x2.coords,
+      inversionAttempts,
+      collector.addDetection
+    );
 
-    const tileCanvas = document.createElement('canvas');
-    tileCanvas.width = tileW;
-    tileCanvas.height = tileH;
-    const tileCtx = tileCanvas.getContext('2d', { willReadFrequently: true });
-
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const sx = Math.min(c * stepX, Math.max(0, canvas.width - tileW));
-        const sy = Math.min(r * stepY, Math.max(0, canvas.height - tileH));
-        const sw = Math.min(tileW, canvas.width - sx);
-        const sh = Math.min(tileH, canvas.height - sy);
-
-        tileCtx.clearRect(0, 0, tileW, tileH);
-        tileCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
-
-        const hit = scanCanvasWithJsQR(tileCanvas, tileCtx, inversionAttempts, sw, sh);
-        if (hit) {
-          addDetection(hit.rawValue, {
-            x: sx + hit.box.x,
-            y: sy + hit.box.y,
-            width: hit.box.width,
-            height: hit.box.height,
-          });
-        }
-      }
-    }
+    // Pass B-offset: Shifted 2x2 (X + stepX/2) + 3x1 (Y + stepY/2) (7 tiles)
+    scanTiles(
+      canvas,
+      offsetGrid7.tileW,
+      offsetGrid7.tileH,
+      offsetGrid7.coords,
+      inversionAttempts,
+      collector.addDetection
+    );
 
     // Pass C: Original full resolution fallback
-    if (results.length === 0) {
+    if (collector.results.length === 0) {
       const hit = scanCanvasWithJsQR(canvas, ctx, inversionAttempts);
       if (hit) {
-        addDetection(hit.rawValue, hit.box);
+        collector.addDetection(hit.rawValue, hit.box);
       }
     }
   };
@@ -208,16 +423,72 @@ async function detectQRCodes(canvas, ctx) {
   runScanPass('dontInvert');
 
   // If nothing found, try inverted light-on-dark QR codes (dark mode)
-  if (results.length === 0) {
+  if (collector.results.length === 0) {
     runScanPass('onlyInvert');
   }
-
-  return results;
 }
 
-function scanCanvasWithJsQR(canvas, ctx, inversionAttempts, width = canvas.width, height = canvas.height) {
+function runDeepScan(canvas, collector, scanBothInversions = false) {
+  if (typeof jsQR !== 'function') {
+    return 0;
+  }
+
+  const beforeCount = collector.results.length;
+  const grid6x4 = createGridTileCoords(
+    canvas.width,
+    canvas.height,
+    6,
+    4,
+    0.25
+  );
+
+  // Normal dark-on-light QR codes in 6x4 tiles
+  scanTiles(
+    canvas,
+    grid6x4.tileW,
+    grid6x4.tileH,
+    grid6x4.coords,
+    'dontInvert',
+    collector.addDetection
+  );
+
+  // Inverted QR codes: run always on manual deep scan, or if still 0 found on auto fallback
+  if (scanBothInversions || collector.results.length === 0) {
+    scanTiles(
+      canvas,
+      grid6x4.tileW,
+      grid6x4.tileH,
+      grid6x4.coords,
+      'onlyInvert',
+      collector.addDetection
+    );
+  }
+
+  return collector.results.length - beforeCount;
+}
+
+function scanCanvasWithJsQR(
+  canvas,
+  ctx,
+  inversionAttempts,
+  width = canvas.width,
+  height = canvas.height
+) {
   const imageData = ctx.getImageData(0, 0, width, height);
-  const code = jsQR(imageData.data, width, height, { inversionAttempts });
+  const useManualInvert = inversionAttempts === 'onlyInvert';
+
+  if (useManualInvert) {
+    const data = imageData.data;
+    for (let i = 0; i < data.length; i += 4) {
+      data[i] = 255 - data[i];
+      data[i + 1] = 255 - data[i + 1];
+      data[i + 2] = 255 - data[i + 2];
+    }
+  }
+
+  const code = jsQR(imageData.data, width, height, {
+    inversionAttempts: useManualInvert ? 'dontInvert' : inversionAttempts,
+  });
 
   if (!code || !code.data) return null;
 

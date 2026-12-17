@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Screen QR Reader",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Scans QR codes visible in the current tab so you can inspect and open their URLs.",
   "permissions": [
     "activeTab"
